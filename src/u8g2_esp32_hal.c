@@ -21,7 +21,9 @@ static u8g2_esp32_hal_t u8g2_esp32_hal;  // HAL state data.
 static uint8_t i2c_buffer[I2C_BUFFER_SIZE];  // I2C transmit buffer.
 static size_t i2c_buf_idx;                   // Current index in I2C buffer.
 
-#define HOST    SPI2_HOST
+// SPI host — defaults to SPI2_HOST; overridden by u8g2_esp32_hal_set_spi_host()
+static spi_host_device_t s_spi_host = SPI2_HOST;
+static bool s_spi_bus_external = false;
 
 #undef ESP_ERROR_CHECK
 #define ESP_ERROR_CHECK(x)                   \
@@ -38,7 +40,22 @@ static size_t i2c_buf_idx;                   // Current index in I2C buffer.
  */
 void u8g2_esp32_hal_init(u8g2_esp32_hal_t u8g2_esp32_hal_param) {
   u8g2_esp32_hal = u8g2_esp32_hal_param;
+  // Reset externally-supplied bus state so a fresh init works correctly
+  bus_i2c = NULL;
+  dev_i2c = NULL;
+  s_spi_bus_external = false;
+  s_spi_host = SPI2_HOST;
 }  // u8g2_esp32_hal_init
+
+void u8g2_esp32_hal_set_i2c_bus(i2c_master_bus_handle_t bus) {
+  bus_i2c = bus;
+  dev_i2c = NULL;
+}
+
+void u8g2_esp32_hal_set_spi_host(spi_host_device_t host) {
+  s_spi_host = host;
+  s_spi_bus_external = true;
+}
 
 /*
  * HAL callback function as prescribed by the U8G2 library.  This callback is
@@ -58,20 +75,26 @@ uint8_t u8g2_esp32_spi_byte_cb(u8x8_t* u8x8,
       break;
 
     case U8X8_MSG_BYTE_INIT: {
-      if (u8g2_esp32_hal.bus.spi.clk == U8G2_ESP32_HAL_UNDEFINED ||
-          u8g2_esp32_hal.bus.spi.mosi == U8G2_ESP32_HAL_UNDEFINED ||
-          u8g2_esp32_hal.bus.spi.cs == U8G2_ESP32_HAL_UNDEFINED) {
+      if (u8g2_esp32_hal.bus.spi.cs == U8G2_ESP32_HAL_UNDEFINED) {
         break;
       }
 
-      spi_bus_config_t bus_config = {0};
-      bus_config.sclk_io_num = u8g2_esp32_hal.bus.spi.clk;   // CLK
-      bus_config.mosi_io_num = u8g2_esp32_hal.bus.spi.mosi;  // MOSI
-      bus_config.miso_io_num = GPIO_NUM_NC;                  // MISO
-      bus_config.quadwp_io_num = GPIO_NUM_NC;                // Not used
-      bus_config.quadhd_io_num = GPIO_NUM_NC;                // Not used
-      // ESP_LOGI(TAG, "... Initializing bus.");
-      ESP_ERROR_CHECK(spi_bus_initialize(HOST, &bus_config, SPI_DMA_CH_AUTO));
+      if (!s_spi_bus_external) {
+        // Caller wants us to own the SPI bus — initialise it now
+        if (u8g2_esp32_hal.bus.spi.clk == U8G2_ESP32_HAL_UNDEFINED ||
+            u8g2_esp32_hal.bus.spi.mosi == U8G2_ESP32_HAL_UNDEFINED) {
+          break;
+        }
+        spi_bus_config_t bus_config = {0};
+        bus_config.sclk_io_num = u8g2_esp32_hal.bus.spi.clk;
+        bus_config.mosi_io_num = u8g2_esp32_hal.bus.spi.mosi;
+        bus_config.miso_io_num = GPIO_NUM_NC;
+        bus_config.quadwp_io_num = GPIO_NUM_NC;
+        bus_config.quadhd_io_num = GPIO_NUM_NC;
+        ESP_ERROR_CHECK(
+            spi_bus_initialize(s_spi_host, &bus_config, SPI_DMA_CH_AUTO));
+      }
+      // else: caller pre-initialised the bus; just add our device to it
 
       spi_device_interface_config_t dev_config = {0};
       dev_config.address_bits = 0;
@@ -87,8 +110,7 @@ uint8_t u8g2_esp32_spi_byte_cb(u8x8_t* u8x8,
       dev_config.queue_size = 200;
       dev_config.pre_cb = NULL;
       dev_config.post_cb = NULL;
-      // ESP_LOGI(TAG, "... Adding device bus.");
-      ESP_ERROR_CHECK(spi_bus_add_device(HOST, &dev_config, &handle_spi));
+      ESP_ERROR_CHECK(spi_bus_add_device(s_spi_host, &dev_config, &handle_spi));
 
       break;
     }
@@ -131,6 +153,10 @@ uint8_t u8g2_esp32_i2c_byte_cb(u8x8_t* u8x8,
     }
 
     case U8X8_MSG_BYTE_INIT: {
+      if (bus_i2c != NULL) {
+        // Caller pre-supplied an I2C bus handle — nothing to initialise
+        break;
+      }
       if (u8g2_esp32_hal.bus.i2c.sda == U8G2_ESP32_HAL_UNDEFINED ||
           u8g2_esp32_hal.bus.i2c.scl == U8G2_ESP32_HAL_UNDEFINED) {
         break;
