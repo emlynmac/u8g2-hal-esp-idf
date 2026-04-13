@@ -13,10 +13,17 @@ static const char* TAG = "u8g2_hal";
 static const unsigned int I2C_TIMEOUT_MS = 1000;
 
 static spi_device_handle_t handle_spi;   // SPI handle.
-static i2c_cmd_handle_t handle_i2c;      // I2C handle.
+static i2c_master_bus_handle_t bus_i2c;  // I2C bus handle.
+static i2c_master_dev_handle_t dev_i2c;  // I2C device handle.
 static u8g2_esp32_hal_t u8g2_esp32_hal;  // HAL state data.
 
-#define HOST    SPI2_HOST
+#define I2C_BUFFER_SIZE 256
+static uint8_t i2c_buffer[I2C_BUFFER_SIZE];  // I2C transmit buffer.
+static size_t i2c_buf_idx;                   // Current index in I2C buffer.
+
+// SPI host — defaults to SPI2_HOST; overridden by u8g2_esp32_hal_set_spi_host()
+static spi_host_device_t s_spi_host = SPI2_HOST;
+static bool s_spi_bus_external = false;
 
 #undef ESP_ERROR_CHECK
 #define ESP_ERROR_CHECK(x)                   \
@@ -33,7 +40,22 @@ static u8g2_esp32_hal_t u8g2_esp32_hal;  // HAL state data.
  */
 void u8g2_esp32_hal_init(u8g2_esp32_hal_t u8g2_esp32_hal_param) {
   u8g2_esp32_hal = u8g2_esp32_hal_param;
+  // Reset externally-supplied bus state so a fresh init works correctly
+  bus_i2c = NULL;
+  dev_i2c = NULL;
+  s_spi_bus_external = false;
+  s_spi_host = SPI2_HOST;
 }  // u8g2_esp32_hal_init
+
+void u8g2_esp32_hal_set_i2c_bus(i2c_master_bus_handle_t bus) {
+  bus_i2c = bus;
+  dev_i2c = NULL;
+}
+
+void u8g2_esp32_hal_set_spi_host(spi_host_device_t host) {
+  s_spi_host = host;
+  s_spi_bus_external = true;
+}
 
 /*
  * HAL callback function as prescribed by the U8G2 library.  This callback is
@@ -53,20 +75,26 @@ uint8_t u8g2_esp32_spi_byte_cb(u8x8_t* u8x8,
       break;
 
     case U8X8_MSG_BYTE_INIT: {
-      if (u8g2_esp32_hal.bus.spi.clk == U8G2_ESP32_HAL_UNDEFINED ||
-          u8g2_esp32_hal.bus.spi.mosi == U8G2_ESP32_HAL_UNDEFINED ||
-          u8g2_esp32_hal.bus.spi.cs == U8G2_ESP32_HAL_UNDEFINED) {
+      if (u8g2_esp32_hal.bus.spi.cs == U8G2_ESP32_HAL_UNDEFINED) {
         break;
       }
 
-      spi_bus_config_t bus_config = {0};
-      bus_config.sclk_io_num = u8g2_esp32_hal.bus.spi.clk;   // CLK
-      bus_config.mosi_io_num = u8g2_esp32_hal.bus.spi.mosi;  // MOSI
-      bus_config.miso_io_num = GPIO_NUM_NC;                  // MISO
-      bus_config.quadwp_io_num = GPIO_NUM_NC;                // Not used
-      bus_config.quadhd_io_num = GPIO_NUM_NC;                // Not used
-      // ESP_LOGI(TAG, "... Initializing bus.");
-      ESP_ERROR_CHECK(spi_bus_initialize(HOST, &bus_config, 1));
+      if (!s_spi_bus_external) {
+        // Caller wants us to own the SPI bus — initialise it now
+        if (u8g2_esp32_hal.bus.spi.clk == U8G2_ESP32_HAL_UNDEFINED ||
+            u8g2_esp32_hal.bus.spi.mosi == U8G2_ESP32_HAL_UNDEFINED) {
+          break;
+        }
+        spi_bus_config_t bus_config = {0};
+        bus_config.sclk_io_num = u8g2_esp32_hal.bus.spi.clk;
+        bus_config.mosi_io_num = u8g2_esp32_hal.bus.spi.mosi;
+        bus_config.miso_io_num = GPIO_NUM_NC;
+        bus_config.quadwp_io_num = GPIO_NUM_NC;
+        bus_config.quadhd_io_num = GPIO_NUM_NC;
+        ESP_ERROR_CHECK(
+            spi_bus_initialize(s_spi_host, &bus_config, SPI_DMA_CH_AUTO));
+      }
+      // else: caller pre-initialised the bus; just add our device to it
 
       spi_device_interface_config_t dev_config = {0};
       dev_config.address_bits = 0;
@@ -76,14 +104,13 @@ uint8_t u8g2_esp32_spi_byte_cb(u8x8_t* u8x8,
       dev_config.duty_cycle_pos = 0;
       dev_config.cs_ena_posttrans = 0;
       dev_config.cs_ena_pretrans = 0;
-      dev_config.clock_speed_hz = 10000;
+      dev_config.clock_speed_hz = 8000000;
       dev_config.spics_io_num = u8g2_esp32_hal.bus.spi.cs;
       dev_config.flags = 0;
       dev_config.queue_size = 200;
       dev_config.pre_cb = NULL;
       dev_config.post_cb = NULL;
-      // ESP_LOGI(TAG, "... Adding device bus.");
-      ESP_ERROR_CHECK(spi_bus_add_device(HOST, &dev_config, &handle_spi));
+      ESP_ERROR_CHECK(spi_bus_add_device(s_spi_host, &dev_config, &handle_spi));
 
       break;
     }
@@ -126,27 +153,27 @@ uint8_t u8g2_esp32_i2c_byte_cb(u8x8_t* u8x8,
     }
 
     case U8X8_MSG_BYTE_INIT: {
+      if (bus_i2c != NULL) {
+        // Caller pre-supplied an I2C bus handle — nothing to initialise
+        break;
+      }
       if (u8g2_esp32_hal.bus.i2c.sda == U8G2_ESP32_HAL_UNDEFINED ||
           u8g2_esp32_hal.bus.i2c.scl == U8G2_ESP32_HAL_UNDEFINED) {
         break;
       }
 
-      i2c_config_t conf = {0};
-      conf.mode = I2C_MODE_MASTER;
-      ESP_LOGI(TAG, "sda_io_num %d", u8g2_esp32_hal.bus.i2c.sda);
-      conf.sda_io_num = u8g2_esp32_hal.bus.i2c.sda;
-      conf.sda_pullup_en = GPIO_PULLUP_ENABLE;
-      ESP_LOGI(TAG, "scl_io_num %d", u8g2_esp32_hal.bus.i2c.scl);
-      conf.scl_io_num = u8g2_esp32_hal.bus.i2c.scl;
-      conf.scl_pullup_en = GPIO_PULLUP_ENABLE;
-      ESP_LOGI(TAG, "clk_speed %d", I2C_MASTER_FREQ_HZ);
-      conf.master.clk_speed = I2C_MASTER_FREQ_HZ;
-      ESP_LOGI(TAG, "i2c_param_config %d", conf.mode);
-      ESP_ERROR_CHECK(i2c_param_config(I2C_MASTER_NUM, &conf));
-      ESP_LOGI(TAG, "i2c_driver_install %d", I2C_MASTER_NUM);
-      ESP_ERROR_CHECK(i2c_driver_install(I2C_MASTER_NUM, conf.mode,
-                                         I2C_MASTER_RX_BUF_DISABLE,
-                                         I2C_MASTER_TX_BUF_DISABLE, 0));
+      i2c_master_bus_config_t bus_config = {
+          .i2c_port = I2C_MASTER_NUM,
+          .sda_io_num = u8g2_esp32_hal.bus.i2c.sda,
+          .scl_io_num = u8g2_esp32_hal.bus.i2c.scl,
+          .clk_source = I2C_CLK_SRC_DEFAULT,
+          .glitch_ignore_cnt = 7,
+          .flags.enable_internal_pullup = true,
+      };
+      ESP_LOGI(TAG, "sda_io_num %d", bus_config.sda_io_num);
+      ESP_LOGI(TAG, "scl_io_num %d", bus_config.scl_io_num);
+      ESP_ERROR_CHECK(i2c_new_master_bus(&bus_config, &bus_i2c));
+      dev_i2c = NULL;
       break;
     }
 
@@ -155,8 +182,9 @@ uint8_t u8g2_esp32_i2c_byte_cb(u8x8_t* u8x8,
       ESP_LOG_BUFFER_HEXDUMP(TAG, data_ptr, arg_int, ESP_LOG_VERBOSE);
 
       while (arg_int > 0) {
-        ESP_ERROR_CHECK(
-            i2c_master_write_byte(handle_i2c, *data_ptr, ACK_CHECK_EN));
+        if (i2c_buf_idx < I2C_BUFFER_SIZE) {
+          i2c_buffer[i2c_buf_idx++] = *data_ptr;
+        }
         data_ptr++;
         arg_int--;
       }
@@ -164,21 +192,25 @@ uint8_t u8g2_esp32_i2c_byte_cb(u8x8_t* u8x8,
     }
 
     case U8X8_MSG_BYTE_START_TRANSFER: {
-      uint8_t i2c_address = u8x8_GetI2CAddress(u8x8);
-      handle_i2c = i2c_cmd_link_create();
-      ESP_LOGD(TAG, "Start I2C transfer to %02X.", i2c_address >> 1);
-      ESP_ERROR_CHECK(i2c_master_start(handle_i2c));
-      ESP_ERROR_CHECK(i2c_master_write_byte(
-          handle_i2c, i2c_address | I2C_MASTER_WRITE, ACK_CHECK_EN));
+      uint8_t i2c_address = u8x8_GetI2CAddress(u8x8) >> 1;
+      ESP_LOGD(TAG, "Start I2C transfer to %02X.", i2c_address);
+      if (dev_i2c == NULL) {
+        i2c_device_config_t dev_config = {
+            .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+            .device_address = i2c_address,
+            .scl_speed_hz = I2C_MASTER_FREQ_HZ,
+        };
+        ESP_ERROR_CHECK(
+            i2c_master_bus_add_device(bus_i2c, &dev_config, &dev_i2c));
+      }
+      i2c_buf_idx = 0;
       break;
     }
 
     case U8X8_MSG_BYTE_END_TRANSFER: {
       ESP_LOGD(TAG, "End I2C transfer.");
-      ESP_ERROR_CHECK(i2c_master_stop(handle_i2c));
-      ESP_ERROR_CHECK(i2c_master_cmd_begin(I2C_MASTER_NUM, handle_i2c,
-                                           pdMS_TO_TICKS(I2C_TIMEOUT_MS)));
-      i2c_cmd_link_delete(handle_i2c);
+      ESP_ERROR_CHECK(i2c_master_transmit(dev_i2c, i2c_buffer, i2c_buf_idx,
+                                          I2C_TIMEOUT_MS));
       break;
     }
   }

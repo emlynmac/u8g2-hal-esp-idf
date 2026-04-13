@@ -12,7 +12,7 @@
 #include "u8g2.h"
 
 #include "driver/gpio.h"
-#include "driver/i2c.h"
+#include "driver/i2c_master.h"
 #include "driver/spi_master.h"
 
 #define U8G2_ESP32_HAL_UNDEFINED GPIO_NUM_NC
@@ -75,6 +75,22 @@ typedef struct {
  * @see U8G2_ESP32_HAL_DEFAULT
  */
 void u8g2_esp32_hal_init(u8g2_esp32_hal_t u8g2_esp32_hal_param);
+
+/**
+ * Supply a pre-initialised I2C master bus handle.
+ * When set, u8g2_esp32_i2c_byte_cb will skip creating its own bus and use
+ * this one instead.  Must be called after u8g2_esp32_hal_init().
+ */
+void u8g2_esp32_hal_set_i2c_bus(i2c_master_bus_handle_t bus);
+
+/**
+ * Supply a pre-initialised SPI host.
+ * When set, u8g2_esp32_spi_byte_cb will skip calling spi_bus_initialize()
+ * and will call spi_bus_add_device() on the provided host instead.
+ * Must be called after u8g2_esp32_hal_init().
+ */
+void u8g2_esp32_hal_set_spi_host(spi_host_device_t host);
+
 uint8_t u8g2_esp32_spi_byte_cb(u8x8_t* u8x8,
                                uint8_t msg,
                                uint8_t arg_int,
